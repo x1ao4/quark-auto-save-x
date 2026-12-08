@@ -99,6 +99,101 @@ def _get_local_timezone() -> str:
         pass
     return "Asia/Shanghai"
 
+def pick_season_number(*candidates):
+    """从多个候选值中取第一个有效的季数（0 为有效值，表示特别篇）
+
+    仅用于读取用户手动指定的匹配季，避免使用 `or` 判断时把第 0 季误当成空值。
+    全部候选值都无效时返回 None。
+    """
+    for value in candidates:
+        if value is None:
+            continue
+        try:
+            text = str(value).strip()
+        except Exception:
+            continue
+        if text == '':
+            continue
+        try:
+            return int(float(text))
+        except Exception:
+            continue
+    return None
+
+def get_task_tmdb_season(task):
+    """从任务配置中解析 (tmdb_id, season_number)，兼容新旧字段
+
+    返回 (tmdb_id, season_number)，无法解析的项为 None；season 为 0 表示特别篇。
+    兼容字段：calendar_info.match / calendar_info.tmdb_id / match / match_tmdb_id / tmdb_id。
+    """
+    try:
+        task = task or {}
+        cal = (task.get('calendar_info') or {})
+        match = (cal.get('match') or {})
+        legacy_match = task.get('match') if isinstance(task.get('match'), dict) else {}
+        tid = (
+            match.get('tmdb_id')
+            or cal.get('tmdb_id')
+            or legacy_match.get('tmdb_id')
+            or task.get('match_tmdb_id')
+            or task.get('tmdb_id')
+        )
+        try:
+            tid = int(tid) if tid not in (None, '') else None
+        except Exception:
+            tid = None
+        sn = pick_season_number(
+            match.get('latest_season_number'),
+            cal.get('latest_season_number'),
+            legacy_match.get('latest_season_number'),
+            task.get('matched_latest_season_number'),
+        )
+        return tid, sn
+    except Exception:
+        return None, None
+
+def get_task_season_pairs(db=None):
+    """返回当前任务引用的 [(tmdb_id, season_number), ...]（去重、保持顺序）
+
+    同一节目允许多个任务订阅不同季（如第 0 季特别篇 + 第 8 季），因此这里按任务
+    逐条收集，而不是只取节目的 latest_season_number。
+    - 任务手动指定了季（含第 0 季）时优先使用；
+    - 未指定季时回退到 shows.latest_season_number。
+    - db 可选，传入已有 CalendarDB 实例可复用连接。
+    """
+    pairs = []
+    seen = set()
+    try:
+        tasks = (config_data or {}).get('tasklist', []) if isinstance(config_data, dict) else []
+        # 读取节目最新季，作为未手动指定季的任务的兜底
+        latest_by_tid = {}
+        try:
+            cur = (db or CalendarDB()).conn.cursor()
+            cur.execute('SELECT tmdb_id, latest_season_number FROM shows')
+            for tid, sn in (cur.fetchall() or []):
+                try:
+                    latest_by_tid[int(tid)] = sn
+                except Exception:
+                    continue
+        except Exception:
+            latest_by_tid = {}
+        for t in tasks:
+            tid_i, sn = get_task_tmdb_season(t)
+            if not tid_i:
+                continue
+            if sn is None:
+                sn = pick_season_number(latest_by_tid.get(tid_i))
+            if sn is None:
+                continue
+            key = (tid_i, int(sn))
+            if key in seen:
+                continue
+            seen.add(key)
+            pairs.append(key)
+    except Exception:
+        return []
+    return pairs
+
 def is_episode_aired(tmdb_id: int, season_number: int, episode_number: int, now_local_dt) -> bool:
     """
     单集是否已播出判定：
@@ -291,13 +386,14 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
                                     try:
                                         if task_info.get('matched_latest_season_number') is not None:
                                             v = int(task_info.get('matched_latest_season_number'))
-                                            if v > 0:
+                                            # 第 0 季为特别篇，用户手动指定时同样参与查询
+                                            if v >= 0:
                                                 season_no = v
                                     except Exception:
                                         season_no = None
                                     
                                     # 使用 tmdb_id + season_number + air_date 查询（episodes 表中没有 show_name 字段）
-                                    if tmdb_id and season_no:
+                                    if tmdb_id and season_no is not None:
                                         cur.execute(
                                             """
                                             SELECT MAX(CAST(episode_number AS INTEGER))
@@ -379,7 +475,8 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
                     try:
                         if t.get('matched_latest_season_number') is not None:
                             v = int(t.get('matched_latest_season_number'))
-                            if v > 0:
+                            # 第 0 季为特别篇，用户手动指定时同样需要统计季级数据
+                            if v >= 0:
                                 season_no_to_use = v
                     except Exception:
                         season_no_to_use = None
@@ -449,7 +546,7 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
                     # 新规则：存在 finale 类型 且 已播出集数 ≥ 本季总集数 => 本季终；否则 播出中
                     has_finale = False
                     try:
-                        if tmdb_id and latest_sn:
+                        if tmdb_id and latest_sn is not None:
                             cur.execute(
                                 """
                                 SELECT 1 FROM episodes
@@ -500,7 +597,7 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
             except Exception:
                 pass
 
-            if (not _effective_transferred) and task_name and tmdb_id and latest_sn:
+            if (not _effective_transferred) and task_name and tmdb_id and latest_sn is not None:
                 try:
                     # 取最近一条转存记录的文件名，解析出日期
                     rdb2 = RecordDB()
@@ -559,7 +656,7 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
             }
             # 写回 season_metrics（以该任务自身匹配到的季号为键；无匹配则跳过）
             try:
-                if tmdb_id and latest_sn:
+                if tmdb_id and latest_sn is not None:
                     from time import time as _now
                     # 计算进度百分比：以 min(aired, total) 为分母；分母<=0 则为 0
                     try:
@@ -574,7 +671,7 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
             except Exception:
                 pass
             try:
-                if task_name and tmdb_id and latest_sn:
+                if task_name and tmdb_id and latest_sn is not None:
                     from time import time as _now
                     # 同一套百分比口径
                     try:
@@ -590,7 +687,8 @@ def enrich_tasks_with_calendar_meta(tasks_info: list) -> list:
                 pass
             
             # 补充最新季号给前端（用于下一集查找逻辑）
-            if latest_sn:
+            # 第 0 季为有效季数（特别篇），不能被当作空值过滤
+            if latest_sn is not None:
                 t['latest_season_number'] = int(latest_sn)
                 
             enriched.append(t)
@@ -685,12 +783,13 @@ def recompute_task_metrics_and_notify(task_name: str) -> bool:
             try:
                 if tgt.get('matched_latest_season_number') is not None:
                     v = int(tgt.get('matched_latest_season_number'))
-                    if v > 0:
+                    # 第 0 季为特别篇，用户手动指定时同样需要计算进度
+                    if v >= 0:
                         season_no = v
             except Exception:
                 season_no = None
         # 未匹配则跳过
-        if tmdb_id is None or season_no is None or int(season_no) <= 0:
+        if tmdb_id is None or season_no is None or int(season_no) < 0:
             return False
 
         from time import time as _now
@@ -2696,13 +2795,11 @@ def update():
             valid_pairs = []
             for t in tasks:
                 name = t.get('taskname') or t.get('task_name') or ''
-                cal = (t.get('calendar_info') or {})
-                match = (cal.get('match') or {})
-                tid = match.get('tmdb_id') or cal.get('tmdb_id')
-                sn = match.get('latest_season_number') or cal.get('latest_season_number')
+                # 统一解析，兼容旧字段；季数 0 为有效值（特别篇）
+                tid, sn = get_task_tmdb_season(t)
                 if name:
                     valid_names.append(name)
-                if tid and sn:
+                if tid and sn is not None:
                     try:
                         valid_pairs.append((int(tid), int(sn)))
                     except Exception:
@@ -6322,14 +6419,15 @@ def get_calendar_tasks():
                     t['matched_poster_local_path'] = matched_show['poster_local_path']
                     # 提供最新季数用于前端展示：优先保留用户设定的匹配季，其次依据有效最新季规则
                     try:
-                        manual_season = (
-                            match.get('latest_season_number')
-                            or cal.get('latest_season_number')
-                            or legacy_match.get('latest_season_number')
-                            or t.get('matched_latest_season_number')
+                        # 注意：第 0 季（特别篇）为有效的手动匹配季，不能用 or 判断
+                        manual_season = pick_season_number(
+                            match.get('latest_season_number'),
+                            cal.get('latest_season_number'),
+                            legacy_match.get('latest_season_number'),
+                            t.get('matched_latest_season_number'),
                         )
-                        if manual_season:
-                            t['matched_latest_season_number'] = int(manual_season)
+                        if manual_season is not None:
+                            t['matched_latest_season_number'] = manual_season
                         else:
                             effective_latest = determine_effective_latest_season(
                                 matched_show['tmdb_id'],
@@ -6374,14 +6472,15 @@ def get_calendar_tasks():
                             try:
                                 full_show = cal_db.get_show(int(bound_show[0]))
                                 if full_show:
-                                    manual_season = (
-                                        match.get('latest_season_number')
-                                        or cal.get('latest_season_number')
-                                        or legacy_match.get('latest_season_number')
-                                        or t.get('matched_latest_season_number')
+                                    # 注意：第 0 季（特别篇）为有效的手动匹配季，不能用 or 判断
+                                    manual_season = pick_season_number(
+                                        match.get('latest_season_number'),
+                                        cal.get('latest_season_number'),
+                                        legacy_match.get('latest_season_number'),
+                                        t.get('matched_latest_season_number'),
                                     )
-                                    if manual_season:
-                                        t['matched_latest_season_number'] = int(manual_season)
+                                    if manual_season is not None:
+                                        t['matched_latest_season_number'] = manual_season
                                     else:
                                         effective_latest = determine_effective_latest_season(
                                             int(bound_show[0]),
@@ -6948,14 +7047,16 @@ def process_single_task_async(task, tmdb_service, cal_db):
                 name = tmdb_service.get_chinese_title_with_fallback(tmdb_id, extracted.get('show_name', ''))
                 first_air = (details.get('first_air_date') or '')[:4]
                 raw_status = (details.get('status') or '')
+                # 手动匹配季允许为第 0 季（特别篇），未指定时才默认第 1 季
+                _match_season = pick_season_number(updated_match.get('latest_season_number'))
+                latest_season_number = _match_season if _match_season is not None else 1
                 try:
-                    localized_status = tmdb_service.get_localized_show_status(int(tmdb_id), int(updated_match.get('latest_season_number') or 1), raw_status)
+                    localized_status = tmdb_service.get_localized_show_status(int(tmdb_id), int(latest_season_number), raw_status)
                     status = localized_status
                 except Exception:
                     status = raw_status
                 # 使用海报语言设置获取海报路径
                 poster_path = tmdb_service.get_poster_path_with_language(int(tmdb_id)) if tmdb_service else (details.get('poster_path') or '')
-                latest_season_number = updated_match.get('latest_season_number') or 1
                 logging.debug(f"process_single_task_async - 最终使用的季数: {latest_season_number}")
 
                 # 获取现有的绑定关系和内容类型，避免被覆盖
@@ -7132,14 +7233,16 @@ def do_calendar_bootstrap() -> tuple:
             first_air = (details.get('first_air_date') or '')[:4]
             # 将原始状态转换为本地化中文，且对 returning_series 场景做本季终/播出中判断
             raw_status = (details.get('status') or '')
+            # 手动匹配季允许为第 0 季（特别篇），未指定时才默认第 1 季
+            _match_season = pick_season_number(match.get('latest_season_number'))
+            latest_season_number = _match_season if _match_season is not None else 1
             try:
-                localized_status = tmdb_service.get_localized_show_status(int(tmdb_id), int(match.get('latest_season_number') or 1), raw_status)
+                localized_status = tmdb_service.get_localized_show_status(int(tmdb_id), int(latest_season_number), raw_status)
                 status = localized_status
             except Exception:
                 status = raw_status
             # 使用海报语言设置获取海报路径
             poster_path = tmdb_service.get_poster_path_with_language(int(tmdb_id)) if tmdb_service else (details.get('poster_path') or '')
-            latest_season_number = match.get('latest_season_number') or 1
 
             # 获取现有的绑定关系和内容类型，避免被覆盖
             existing_show = cal_db.get_show(int(tmdb_id))
@@ -7827,79 +7930,89 @@ def calendar_refresh_latest_season():
 
         try:
             show_name_for_log = show.get('name') or f"tmdb:{tmdb_id}"
-            logging.info(f">>> 开始执行刷新最新季元数据 [{show_name_for_log}]")
+            logging.info(f">>> 开始执行刷新季元数据 [{show_name_for_log}]")
         except Exception:
             pass
 
-        latest_season = int(show['latest_season_number'])
-        season = tmdb_service.get_tv_show_episodes(tmdb_id, latest_season) or {}
-        episodes = season.get('episodes', []) or []
+        # 刷新该节目被任务引用的所有季（同一节目可被多个任务订阅不同季）；无引用时回退到最新季
+        latest_season = pick_season_number(show.get('latest_season_number'))
+        season_numbers = [sn for (tid, sn) in get_task_season_pairs(cal_db) if tid == int(tmdb_id)]
+        if not season_numbers:
+            season_numbers = [latest_season if latest_season is not None else 1]
+        # 去重并保持顺序
+        season_numbers = [int(sn) for sn in dict.fromkeys(season_numbers) if sn is not None]
 
         from time import time as _now
         now_ts = int(_now())
 
         any_written = False
-        # 根因修复：清理本地该季中 TMDB 不存在的多余集
-        try:
-            valid_eps = []
-            for _ep in episodes:
-                try:
-                    n = int(_ep.get('episode_number') or 0)
-                    if n > 0:
-                        valid_eps.append(n)
-                except Exception:
-                    pass
-            cal_db.prune_season_episodes_not_in(int(tmdb_id), int(latest_season), valid_eps)
-        except Exception:
-            pass
-        for ep in episodes:
-            cal_db.upsert_episode(
-                tmdb_id=int(tmdb_id),
-                season_number=latest_season,
-                episode_number=int(ep.get('episode_number') or 0),
-                name=ep.get('name') or '',
-                overview=ep.get('overview') or '',
-                air_date=ep.get('air_date') or '',
-                runtime=ep.get('runtime'),
-                ep_type=(ep.get('episode_type') or ep.get('type')),
-                updated_at=now_ts,
-            )
-        # 如果有 Trakt 的源时间/时区，计算每集的本地播出日期并更新 air_date_local
-        update_episodes_air_date_local(cal_db, int(tmdb_id), latest_season, episodes)
-        any_written = True
+        total_updated = 0
+        for season_number in season_numbers:
+            season = tmdb_service.get_tv_show_episodes(tmdb_id, int(season_number)) or {}
+            episodes = season.get('episodes', []) or []
+            total_updated += len(episodes)
 
-        # 同步更新 seasons 表的季名称与总集数
-        try:
-            season_name_raw = season.get('name') or ''
-            season_name_processed = tmdb_service.process_season_name(season_name_raw)
-        except Exception:
-            season_name_processed = season.get('name') or ''
-        try:
-            cal_db.upsert_season(
-                int(tmdb_id),
-                int(latest_season),
-                len(episodes),
-                f"/tv/{tmdb_id}/season/{latest_season}",
-                season_name_processed
-            )
-            # 写回 season_metrics（air/total），transferred 留待聚合更新
+            # 根因修复：清理本地该季中 TMDB 不存在的多余集
             try:
-                # 使用 is_episode_aired 逐集判断计算已播出集数（考虑播出时间）
-                # 修复：不再使用简单的日期比较，而是逐集调用 is_episode_aired 判断是否已播出
-                try:
-                    from zoneinfo import ZoneInfo as _ZoneInfo
-                    local_tz = _ZoneInfo(_get_local_timezone())
-                    now_local_dt = datetime.now(local_tz)
-                except Exception:
-                    now_local_dt = datetime.now()
-                aired_cnt = compute_aired_count_by_episode_check(int(tmdb_id), int(latest_season), now_local_dt)
-                progress_pct = 0
-                from time import time as _now
-                cal_db.upsert_season_metrics(int(tmdb_id), int(latest_season), None, aired_cnt, int(len(episodes)), int(progress_pct), int(_now()))
+                valid_eps = []
+                for _ep in episodes:
+                    try:
+                        n = int(_ep.get('episode_number') or 0)
+                        if n > 0:
+                            valid_eps.append(n)
+                    except Exception:
+                        pass
+                cal_db.prune_season_episodes_not_in(int(tmdb_id), int(season_number), valid_eps)
             except Exception:
                 pass
-        except Exception:
-            pass
+            for ep in episodes:
+                cal_db.upsert_episode(
+                    tmdb_id=int(tmdb_id),
+                    season_number=int(season_number),
+                    episode_number=int(ep.get('episode_number') or 0),
+                    name=ep.get('name') or '',
+                    overview=ep.get('overview') or '',
+                    air_date=ep.get('air_date') or '',
+                    runtime=ep.get('runtime'),
+                    ep_type=(ep.get('episode_type') or ep.get('type')),
+                    updated_at=now_ts,
+                )
+            # 如果有 Trakt 的源时间/时区，计算每集的本地播出日期并更新 air_date_local
+            update_episodes_air_date_local(cal_db, int(tmdb_id), int(season_number), episodes)
+            any_written = True
+
+            # 同步更新 seasons 表的季名称与总集数
+            try:
+                season_name_raw = season.get('name') or ''
+                season_name_processed = tmdb_service.process_season_name(season_name_raw)
+            except Exception:
+                season_name_processed = season.get('name') or ''
+            try:
+                cal_db.upsert_season(
+                    int(tmdb_id),
+                    int(season_number),
+                    len(episodes),
+                    f"/tv/{tmdb_id}/season/{season_number}",
+                    season_name_processed
+                )
+                # 写回 season_metrics（air/total），transferred 留待聚合更新
+                try:
+                    # 使用 is_episode_aired 逐集判断计算已播出集数（考虑播出时间）
+                    # 修复：不再使用简单的日期比较，而是逐集调用 is_episode_aired 判断是否已播出
+                    try:
+                        from zoneinfo import ZoneInfo as _ZoneInfo
+                        local_tz = _ZoneInfo(_get_local_timezone())
+                        now_local_dt = datetime.now(local_tz)
+                    except Exception:
+                        now_local_dt = datetime.now()
+                    aired_cnt = compute_aired_count_by_episode_check(int(tmdb_id), int(season_number), now_local_dt)
+                    progress_pct = 0
+                    from time import time as _now
+                    cal_db.upsert_season_metrics(int(tmdb_id), int(season_number), None, aired_cnt, int(len(episodes)), int(progress_pct), int(_now()))
+                except Exception:
+                    pass
+            except Exception:
+                pass
         # 单节目手动刷新完成后，立即重算已播出/进度并同步前后端
         try:
             recompute_show_aired_progress(int(tmdb_id))
@@ -7916,10 +8029,10 @@ def calendar_refresh_latest_season():
         except Exception:
             pass
         try:
-            logging.info(f">>> 刷新最新季元数据 [{show_name_for_log}] 执行成功")
+            logging.info(f">>> 刷新季元数据 [{show_name_for_log} · 第 {', '.join(str(s) for s in season_numbers)} 季] 执行成功")
         except Exception:
             pass
-        return jsonify({"success": True, "updated": len(episodes)})
+        return jsonify({"success": True, "updated": total_updated, "seasons": season_numbers})
     except Exception as e:
         return jsonify({"success": False, "message": f"刷新失败: {str(e)}"})
 
@@ -7980,7 +8093,7 @@ def calendar_refresh_episode():
         season_number = request.args.get('season_number', type=int)
         episode_number = request.args.get('episode_number', type=int)
         
-        if not tmdb_id or not season_number or not episode_number:
+        if not tmdb_id or season_number is None or season_number < 0 or not episode_number:
             return jsonify({"success": False, "message": "缺少必要参数"})
 
         tmdb_api_key = config_data.get('tmdb_api_key', '')
@@ -8033,7 +8146,7 @@ def calendar_refresh_episodes_batch():
         season_number = request.args.get('season_number', type=int)
         episode_numbers_raw = request.args.get('episode_numbers', '')
 
-        if not tmdb_id or not season_number or not episode_numbers_raw:
+        if not tmdb_id or season_number is None or season_number < 0 or not episode_numbers_raw:
             return jsonify({"success": False, "message": "缺少必要参数"})
 
         try:
@@ -8104,7 +8217,7 @@ def calendar_refresh_season():
         is_batch_refresh = request.args.get('is_batch_refresh', 'false').lower() == 'true'
         is_edit_metadata_refresh = request.args.get('is_edit_metadata_refresh', 'false').lower() == 'true'
         
-        if not tmdb_id or not season_number:
+        if not tmdb_id or season_number is None or season_number < 0:
             return jsonify({"success": False, "message": "缺少必要参数"})
 
         tmdb_api_key = config_data.get('tmdb_api_key', '')
@@ -8255,12 +8368,10 @@ def calendar_refresh_season():
             bound_tasks = []
             for _t in tasks:
                 _name = _t.get('taskname') or _t.get('task_name') or ''
-                _cal = (_t.get('calendar_info') or {})
-                _match = (_cal.get('match') or {})
-                _tid = _match.get('tmdb_id') or _cal.get('tmdb_id')
-                _matched_sn = _t.get('matched_latest_season_number')
+                # 统一解析，兼容旧字段；季数 0 为有效值（特别篇）
+                _tid, _matched_sn = get_task_tmdb_season(_t)
                 if _name and _tid and int(_tid) == int(tmdb_id):
-                    # 仅对匹配到同一季的任务执行回填
+                    # 仅对匹配到同一季的任务执行回填，避免多季订阅互相覆盖进度
                     if _matched_sn is None or int(_matched_sn) == int(season_number):
                         bound_tasks.append(_name)
             for _task_name in bound_tasks:
@@ -8425,6 +8536,20 @@ def calendar_edit_metadata():
 
         if not task_name:
             return jsonify({"success": False, "message": "缺少任务名称"})
+
+        # 解析用户手动指定的季数：允许第 0 季（特别篇），空值视为未指定
+        manual_season_number = None
+        if new_season_number is not None and str(new_season_number).strip() != '':
+            try:
+                # 兼容数字与数字字符串（如 JSON 中的 8 或 "8"）
+                manual_season_number = int(new_season_number)
+            except Exception:
+                try:
+                    manual_season_number = int(str(new_season_number).strip())
+                except Exception:
+                    return jsonify({"success": False, "message": "季数必须为数字"})
+            if manual_season_number < 0:
+                return jsonify({"success": False, "message": "季数不能为负数"})
 
         global config_data
         tasks = config_data.get('tasklist', [])
@@ -8633,10 +8758,8 @@ def calendar_edit_metadata():
                 msg = '已取消匹配，并清除了原有的节目数据'
                 return jsonify({"success": True, "message": msg})
             
-            try:
-                season_no = int(new_season_number or 1)
-            except Exception:
-                season_no = 1
+            # 未指定季数时默认第 1 季；显式指定第 0 季（特别篇）时保持 0
+            season_no = manual_season_number if manual_season_number is not None else 1
 
             # 若 tmdb 发生变更，先解绑旧节目的任务引用；实际清理延后到配置写盘之后
             old_to_purge_tmdb_id = None
@@ -8704,11 +8827,8 @@ def calendar_edit_metadata():
                 eps = (season or {}).get('episodes', []) or []
                 from time import time as _now
                 now_ts = int(_now())
-                # 清理除当前季外的其他季数据，避免残留
-                try:
-                    cal_db.purge_other_seasons(int(new_tid), int(season_no))
-                except Exception:
-                    pass
+                # 不再清理其他季：同一节目可能被其他任务订阅了不同季（如第 0 季 + 第 8 季），
+                # 未再被任何任务引用的季由后续 cleanup_orphan_data 统一清理
                 # 根因修复：清理本地该季中 TMDB 不存在的多余集
                 try:
                     valid_eps = []
@@ -8777,13 +8897,11 @@ def calendar_edit_metadata():
                 _valid_pairs = []
                 for _t in _tasks:
                     _n = _t.get('taskname') or _t.get('task_name') or ''
-                    _cal = (_t.get('calendar_info') or {})
-                    _match = (_cal.get('match') or {})
-                    _tid = _match.get('tmdb_id') or _cal.get('tmdb_id')
-                    _sn = _match.get('latest_season_number') or _cal.get('latest_season_number')
+                    # 统一解析，兼容旧字段；季数 0 为有效值（特别篇）
+                    _tid, _sn = get_task_tmdb_season(_t)
                     if _n:
                         _valid_names.append(_n)
-                    if _tid and _sn:
+                    if _tid and _sn is not None:
                         try:
                             _valid_pairs.append((int(_tid), int(_sn)))
                         except Exception:
@@ -8797,20 +8915,18 @@ def calendar_edit_metadata():
             except Exception:
                 pass
         # 场景二：未提供 new_tmdb_id，但提供了 new_season_number（仅修改季数）
-        elif (new_season_number is not None) and (str(new_season_number).strip() != '') and old_tmdb_id:
-            try:
-                season_no = int(new_season_number)
-            except Exception:
-                return jsonify({"success": False, "message": "季数必须为数字"})
+        elif manual_season_number is not None and old_tmdb_id:
+            season_no = manual_season_number
 
             # 检查是否与当前匹配的季数相同，如果相同则跳过处理
-            current_match_season = (
-                match.get('latest_season_number')
-                or legacy_match.get('latest_season_number')
-                or target.get('matched_latest_season_number')
-                or cal.get('latest_season_number')
+            # 注意：第 0 季（特别篇）为有效季数，需用显式判断而非 or
+            current_match_season = pick_season_number(
+                match.get('latest_season_number'),
+                legacy_match.get('latest_season_number'),
+                target.get('matched_latest_season_number'),
+                cal.get('latest_season_number'),
             )
-            if current_match_season and int(current_match_season) == season_no:
+            if current_match_season is not None and int(current_match_season) == season_no:
                 # 季数未变化，跳过处理
                 pass
             else:
@@ -8829,11 +8945,8 @@ def calendar_edit_metadata():
                     eps = season.get('episodes', []) or []
                     from time import time as _now
                     now_ts = int(_now())
-                    # 清理除当前季外其他季，避免残留
-                    try:
-                        cal_db.purge_other_seasons(int(old_tmdb_id), int(season_no))
-                    except Exception:
-                        pass
+                    # 不再清理其他季：同一节目可能被其他任务订阅了不同季，
+                    # 未再被任何任务引用的季由后续 cleanup_orphan_data 统一清理
                     # 根因修复：清理本地该季中 TMDB 不存在的多余集
                     try:
                         valid_eps = []
@@ -8888,13 +9001,11 @@ def calendar_edit_metadata():
                     _valid_pairs = []
                     for _t in _tasks:
                         _n = _t.get('taskname') or _t.get('task_name') or ''
-                        _cal = (_t.get('calendar_info') or {})
-                        _match = (_cal.get('match') or {})
-                        _tid = _match.get('tmdb_id') or _cal.get('tmdb_id')
-                        _sn = _match.get('latest_season_number') or _cal.get('latest_season_number')
+                        # 统一解析，兼容旧字段；季数 0 为有效值（特别篇）
+                        _tid, _sn = get_task_tmdb_season(_t)
                         if _n:
                             _valid_names.append(_n)
-                        if _tid and _sn:
+                        if _tid and _sn is not None:
                             try:
                                 _valid_pairs.append((int(_tid), int(_sn)))
                             except Exception:
@@ -9015,11 +9126,11 @@ def calendar_edit_metadata():
             # 如果重新匹配，使用新的 tmdb_id 和 season_number
             final_tmdb_id = new_tid
             final_season_number = season_no
-        elif (new_season_number is not None) and (str(new_season_number).strip() != '') and old_tmdb_id:
-            # 如果只修改了季数，使用当前的 tmdb_id 和新的季数
+        elif manual_season_number is not None and old_tmdb_id:
+            # 如果只修改了季数，使用当前的 tmdb_id 和新的季数（允许第 0 季）
             try:
                 final_tmdb_id = old_tmdb_id
-                final_season_number = int(new_season_number)
+                final_season_number = int(manual_season_number)
             except Exception:
                 pass
         elif custom_poster_url and old_tmdb_id:
@@ -9188,39 +9299,52 @@ def run_calendar_refresh_all_internal():
             shows = []
         any_written = False
         status_changed_any = False
+        # 任务引用的季（同一节目可能订阅多个季，需逐季刷新）
+        pairs_by_tid = {}
+        for _tid, _sn in get_task_season_pairs(db):
+            pairs_by_tid.setdefault(int(_tid), []).append(int(_sn))
         for tmdb_id in shows:
             try:
                 # 直接重用内部逻辑
                 with app.app_context():
-                    # 调用与 endpoint 相同的刷新流程
-                    season = tmdb_service.get_tv_show_episodes(int(tmdb_id), int(db.get_show(int(tmdb_id))['latest_season_number'])) or {}
-                    episodes = season.get('episodes', []) or []
+                    show_row = db.get_show(int(tmdb_id)) or {}
+                    season_numbers = pairs_by_tid.get(int(tmdb_id))
+                    if not season_numbers:
+                        season_numbers = [pick_season_number(show_row.get('latest_season_number'))]
+                    # 去重并过滤无效值
+                    season_numbers = [sn for sn in dict.fromkeys(season_numbers) if sn is not None]
                     from time import time as _now
                     now_ts = int(_now())
-                    for ep in episodes:
-                        db.upsert_episode(
-                            tmdb_id=int(tmdb_id),
-                            season_number=int(db.get_show(int(tmdb_id))['latest_season_number']),
-                            episode_number=int(ep.get('episode_number') or 0),
-                            name=ep.get('name') or '',
-                            overview=ep.get('overview') or '',
-                            air_date=ep.get('air_date') or '',
-                            runtime=ep.get('runtime'),
-                            ep_type=(ep.get('episode_type') or ep.get('type')),
-                            updated_at=now_ts,
-                        )
-                        any_written = True
-                    
-                    # 如果有 Trakt 的源时间/时区，计算每集的本地播出日期并更新 air_date_local
-                    # 如果没有时区信息，将 air_date_local 设置为与 air_date 相同的值
-                    update_episodes_air_date_local(db, int(tmdb_id), int(db.get_show(int(tmdb_id))['latest_season_number']), episodes)
+                    for season_number in season_numbers:
+                        # 调用与 endpoint 相同的刷新流程
+                        season = tmdb_service.get_tv_show_episodes(int(tmdb_id), int(season_number)) or {}
+                        episodes = season.get('episodes', []) or []
+                        for ep in episodes:
+                            db.upsert_episode(
+                                tmdb_id=int(tmdb_id),
+                                season_number=int(season_number),
+                                episode_number=int(ep.get('episode_number') or 0),
+                                name=ep.get('name') or '',
+                                overview=ep.get('overview') or '',
+                                air_date=ep.get('air_date') or '',
+                                runtime=ep.get('runtime'),
+                                ep_type=(ep.get('episode_type') or ep.get('type')),
+                                updated_at=now_ts,
+                            )
+                            any_written = True
+
+                        # 如果有 Trakt 的源时间/时区，计算每集的本地播出日期并更新 air_date_local
+                        # 如果没有时区信息，将 air_date_local 设置为与 air_date 相同的值
+                        update_episodes_air_date_local(db, int(tmdb_id), int(season_number), episodes)
 
                     # 新增：节目状态变更检测与更新（如 Returning → 本季终/已完结 等）
                     try:
                         existing_show = db.get_show(int(tmdb_id)) or {}
                         raw_details = tmdb_service.get_tv_show_details(int(tmdb_id)) or {}
                         raw_status = (raw_details.get('status') or '')
-                        latest_sn_for_status = int((existing_show or {}).get('latest_season_number') or 1)
+                        # 第 0 季（特别篇）为用户手动匹配时同样有效，不能被回退成第 1 季
+                        _show_season = pick_season_number((existing_show or {}).get('latest_season_number'))
+                        latest_sn_for_status = _show_season if _show_season is not None else 1
                         try:
                             localized_status = tmdb_service.get_localized_show_status(int(tmdb_id), latest_sn_for_status, raw_status)
                         except Exception:
@@ -9235,7 +9359,7 @@ def run_calendar_refresh_all_internal():
                                 year=(existing_show or {}).get('year') or '',
                                 status=localized_status,
                                 poster_local_path=(existing_show or {}).get('poster_local_path') or '',
-                                latest_season_number=int((existing_show or {}).get('latest_season_number') or 1),
+                                latest_season_number=latest_sn_for_status,
                                 last_refreshed_at=now_ts,
                                 bound_task_names=(existing_show or {}).get('bound_task_names') or '',
                                 content_type=(existing_show or {}).get('content_type') or '',
@@ -9281,21 +9405,28 @@ def get_calendar_episodes_local():
                     return jsonify(cache_data)
         
         db = CalendarDB()
-        # 建立 tmdb_id -> 任务信息 映射，用于前端筛选（任务名/类型）
+        # 任务引用的 (tmdb_id, season_number)：同一节目多季订阅时逐季返回
+        referenced_pairs = get_task_season_pairs(db)
+        # 建立 tmdb_id -> 任务信息、以及 (tmdb_id, season) -> 任务信息 映射，用于前端筛选（任务名/类型）
         tmdb_to_taskinfo = {}
+        pair_to_taskinfo = {}
         try:
             tasks = config_data.get('tasklist', [])
             for t in tasks:
                 cal = (t.get('calendar_info') or {})
-                match = (cal.get('match') or {})
                 extracted = (cal.get('extracted') or {})
-                tid = match.get('tmdb_id')
+                # 统一解析，兼容旧字段；季数 0 为有效值（特别篇）
+                tid, sn = get_task_tmdb_season(t)
                 if tid:
-                    tmdb_to_taskinfo[int(tid)] = {
+                    task_info = {
                         'task_name': t.get('taskname') or t.get('task_name') or '',
                         'content_type': extracted.get('content_type') or extracted.get('type') or 'other',
                         'progress': {}
                     }
+                    tmdb_to_taskinfo[int(tid)] = task_info
+                    # 按季建立精确映射，避免同一节目的多季订阅被归到同一个任务
+                    if sn is not None:
+                        pair_to_taskinfo[(int(tid), int(sn))] = task_info
             # 若未能建立完整映射，尝试基于 shows 表名称与任务 extracted.show_name 做一次兜底绑定
             if not tmdb_to_taskinfo:
                 try:
@@ -9528,7 +9659,21 @@ def get_calendar_episodes_local():
             show = db.get_show(int(tmdb_id))
             if not show:
                 return jsonify({'success': True, 'data': {'episodes': [], 'total': 0}})
-            eps = db.list_latest_season_episodes(int(tmdb_id), int(show['latest_season_number']))
+            # 该节目被任务引用的所有季（支持同一节目多季订阅）；无引用时回退到最新季
+            season_numbers = [sn for (tid, sn) in referenced_pairs if tid == int(tmdb_id)]
+            if not season_numbers:
+                _fallback_season = pick_season_number(show.get('latest_season_number'))
+                if _fallback_season is not None:
+                    season_numbers = [_fallback_season]
+            # 去重并保持顺序
+            season_numbers = list(dict.fromkeys(season_numbers))
+            eps = []
+            for sn in season_numbers:
+                for e in db.list_latest_season_episodes(int(tmdb_id), int(sn)):
+                    # 补充 tmdb_id 和 season_number（批量计算与前端分组需要）
+                    e['tmdb_id'] = int(tmdb_id)
+                    e['season_number'] = int(sn)
+                    eps.append(e)
             # 根据 calendar_timezone_mode 选择使用 air_date 还是 air_date_local
             # air_date_local 应该已经包含了偏移值，直接使用即可
             for e in eps:
@@ -9536,21 +9681,18 @@ def get_calendar_episodes_local():
                     e['display_air_date'] = e['air_date_local']
                 else:
                     e['display_air_date'] = e.get('air_date') or ''
-                # 补充 tmdb_id 和 season_number（批量计算需要）
-                e['tmdb_id'] = int(tmdb_id)
-                e['season_number'] = int(show['latest_season_number'])
             # 批量计算 is_aired（优化性能）
             batch_compute_is_aired(eps, db)
-            # 注入任务信息与标准化进度
-            info = tmdb_to_taskinfo.get(int(tmdb_id))
-            if info:
-                for e in eps:
-                    e['task_info'] = info
-                    # 合并标准化进度
-                    tname = info.get('task_name') or ''
-                    p = progress_by_task.get(tname)
-                    if p:
-                        e['task_info']['progress'] = p
+            # 注入任务信息与标准化进度（按季精确匹配任务，避免多季订阅串任务）
+            for e in eps:
+                info = pair_to_taskinfo.get((int(tmdb_id), int(e.get('season_number')))) or tmdb_to_taskinfo.get(int(tmdb_id))
+                if not info:
+                    continue
+                e['task_info'] = info
+                tname = info.get('task_name') or ''
+                p = progress_by_task.get(tname)
+                if p:
+                    e['task_info']['progress'] = p
             result_data = {'success': True, 'data': {'episodes': eps, 'total': len(eps), 'show': show}}
             
             # 更新缓存
@@ -9559,8 +9701,8 @@ def get_calendar_episodes_local():
             
             return jsonify(result_data)
         else:
-            # 返回全部最新季汇总（供周视图合并展示）
-            eps = db.list_all_latest_episodes()
+            # 返回任务引用的所有季汇总（供周视图合并展示，支持同一节目多季订阅）
+            eps = db.list_all_latest_episodes(referenced_pairs or None)
             # 根据 calendar_timezone_mode 选择使用 air_date 还是 air_date_local
             # air_date_local 应该已经包含了偏移值，直接使用即可
             for e in eps:
@@ -9571,7 +9713,13 @@ def get_calendar_episodes_local():
             # 批量计算 is_aired（优化性能）
             batch_compute_is_aired(eps, db)
             for e in eps:
-                info = tmdb_to_taskinfo.get(int(e.get('tmdb_id')))
+                try:
+                    pair_key = (int(e.get('tmdb_id')), int(e.get('season_number')))
+                except Exception:
+                    pair_key = None
+                info = pair_to_taskinfo.get(pair_key) if pair_key else None
+                if not info:
+                    info = tmdb_to_taskinfo.get(int(e.get('tmdb_id')))
                 if info:
                     e['task_info'] = info
                     tname = info.get('task_name') or ''

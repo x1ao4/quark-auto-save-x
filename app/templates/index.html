@@ -3189,7 +3189,7 @@
                         </a>
                         <span v-else>{{ editMetadata.display.matched_label }}</span>
                       </div>
-                      <span v-if="editMetadata.display.matched_season_number" class="matched-season-wrap">
+                      <span v-if="editMetadata.display.matched_season_number !== '' && editMetadata.display.matched_season_number != null" class="matched-season-wrap">
                         <span class="input-group-text square-append">第</span>
                         <a href="#" @click.prevent="editMetadata.display.matched_tmdb_id && window.open('https://www.themoviedb.org/tv/' + editMetadata.display.matched_tmdb_id + '/season/' + parseInt(editMetadata.display.matched_season_number), '_blank')" class="matched-link matched-season">
                           {{ editMetadata.display.matched_season_number }}
@@ -3210,7 +3210,7 @@
                     <div class="input-group-append">
                       <span class="input-group-text square-append season-left">第</span>
                     </div>
-                    <input type="number" min="1" class="form-control no-spinner edit-season-number"
+                    <input type="number" min="0" class="form-control no-spinner edit-season-number"
                            v-model.number="editMetadata.form.season_number"
                            placeholder="1"
                            :style="{ width: (editMetadata.display.seasonInputWidth || '32px'), minWidth: '32px', flex: '0 0 auto', padding: '0 8px' }"
@@ -5831,7 +5831,7 @@
             const seasonNumber = (calendarTask.matched_latest_season_number != null)
               ? Number(calendarTask.matched_latest_season_number)
               : null;
-            if (!seasonNumber || Number.isNaN(seasonNumber) || seasonNumber <= 0) {
+            if (seasonNumber === null || Number.isNaN(seasonNumber) || seasonNumber < 0) {
               return { date: '', time: airTime };
             }
 
@@ -5929,11 +5929,13 @@
             const airedCount = this.getTaskAiredCount(task);
             const nextEpNumber = airedCount + 1;
             
-            // 获取任务的 tmdb_id 和 season_number
+            // 获取任务的 tmdb_id 和 season_number（第 0 季为有效值，不能当作空）
             const tmdbId = task.match_tmdb_id || task.tmdb_id;
-            const seasonNumber = task.latest_season_number || task.season_number;
+            const seasonNumber = (task.latest_season_number !== null && task.latest_season_number !== undefined)
+              ? task.latest_season_number
+              : task.season_number;
             
-            if (!tmdbId || !seasonNumber) return null;
+            if (!tmdbId || seasonNumber === null || seasonNumber === undefined || seasonNumber === '') return null;
             
             // 在 calendar.episodes 中查找对应的集
             if (!this.calendar.episodes || !Array.isArray(this.calendar.episodes)) return null;
@@ -6652,12 +6654,15 @@
           }
 
           const tasklist = (this.formData && this.formData.tasklist) ? this.formData.tasklist : [];
-          const tmdbIds = [];
+          const tmdbIdSet = new Set();
           tasklist.forEach(t => {
             const cal = (t && t.calendar_info) ? t.calendar_info : {};
             const match = cal.match || {};
-            if (match.tmdb_id) tmdbIds.push(match.tmdb_id);
+            // 同一节目可能被多个任务订阅不同季，按 tmdb_id 去重后由后端统一刷新所有引用季
+            const tid = Number(match.tmdb_id);
+            if (!Number.isNaN(tid) && tid > 0) tmdbIdSet.add(tid);
           });
+          const tmdbIds = Array.from(tmdbIdSet);
 
           for (const id of tmdbIds) {
             try {
@@ -7068,10 +7073,12 @@
               return;
             }
             
-            // 创建唯一键：节目名称 + 任务名称 + 季数
+            // 创建唯一键：节目名称 + 任务名称 + 季数（第 0 季为有效值，不能回退为第 1 季）
             const showName = episode.show_name || 'unknown';
             const taskName = (episode.task_info && episode.task_info.task_name) ? episode.task_info.task_name : 'unknown';
-            const seasonNumber = episode.season_number || 1;
+            const seasonNumber = (episode.season_number !== null && episode.season_number !== undefined && episode.season_number !== '')
+              ? episode.season_number
+              : 1;
             
             // 清理键值，防止特殊字符导致问题
             const cleanShowName = String(showName).replace(/[^a-zA-Z0-9\u4e00-\u9fa5]/g, '_');
@@ -7147,7 +7154,9 @@
           
           const firstEpisode = parseInt(episodeGroup[0].episode_number) || 0;
           const lastEpisode = parseInt(episodeGroup[episodeGroup.length - 1].episode_number) || 0;
-          const seasonNumber = parseInt(episodeGroup[0].season_number) || 1;
+          // 第 0 季为有效值（特别篇），解析失败时才回退为第 1 季
+          const rawSeason = parseInt(episodeGroup[0].season_number);
+          const seasonNumber = Number.isNaN(rawSeason) ? 1 : rawSeason;
           
           // 确保集数和季数都是有效的数字
           if (isNaN(firstEpisode) || isNaN(lastEpisode) || isNaN(seasonNumber)) {
@@ -7210,14 +7219,24 @@
             }
             this.calendar.refreshing = true;
             const tasklist = (this.formData && this.formData.tasklist) ? this.formData.tasklist : [];
-            // 收集 tmdb_id -> 匹配季号映射
-            const tmdbToSeason = {};
+            // 收集需要刷新的 (tmdb_id, season_number) 组合
+            // 同一节目可能被多个任务订阅不同季（如第 0 季特别篇 + 第 8 季），不能按 tmdb_id 去重
+            const seasonPairs = [];
+            const pairKeys = new Set();
+            const addSeasonPair = (tid, sn) => {
+              if (!tid || sn === null || sn === undefined || sn === '') return;
+              const tidNum = Number(tid);
+              const snNum = Number(sn);
+              if (Number.isNaN(tidNum) || Number.isNaN(snNum)) return;
+              const key = `${tidNum}_${snNum}`;
+              if (pairKeys.has(key)) return;
+              pairKeys.add(key);
+              seasonPairs.push({ tmdb_id: tidNum, season_number: snNum });
+            };
             // 优先使用日历任务最新数据
             try {
               (this.calendar.tasks || []).forEach(t => {
-                const tid = t.match_tmdb_id;
-                const sn = t.matched_latest_season_number;
-                if (tid && sn) tmdbToSeason[tid] = sn;
+                addSeasonPair(t.match_tmdb_id, t.matched_latest_season_number);
               });
             } catch (e) {}
             // 回退表单任务里的匹配季
@@ -7225,18 +7244,19 @@
               try {
                 const cal = (t && t.calendar_info) ? t.calendar_info : {};
                 const match = cal.match || {};
-                const tid = match.tmdb_id;
-                const sn = match.latest_season_number;
-                if (tid && sn && !tmdbToSeason[tid]) tmdbToSeason[tid] = sn;
+                addSeasonPair(match.tmdb_id, match.latest_season_number);
               } catch (e) {}
             });
 
-            const tmdbIds = Object.keys(tmdbToSeason).map(v => Number(v)).filter(Boolean);
-            const idsToRefresh = Array.isArray(onlyTmdbIds) && onlyTmdbIds.length
-              ? onlyTmdbIds
-              : (allowFullRefresh ? tmdbIds : []);
+            let pairsToRefresh = [];
+            if (Array.isArray(onlyTmdbIds) && onlyTmdbIds.length) {
+              const onlySet = new Set(onlyTmdbIds.map(v => Number(v)));
+              pairsToRefresh = seasonPairs.filter(p => onlySet.has(p.tmdb_id));
+            } else if (allowFullRefresh) {
+              pairsToRefresh = seasonPairs;
+            }
 
-            if (!idsToRefresh || idsToRefresh.length === 0) {
+            if (!pairsToRefresh || pairsToRefresh.length === 0) {
               // 未授权全量且未指定节目，直接跳过
               if (!isAutoRefresh) {
                 this.showToast('没有可刷新的节目数据');
@@ -7248,7 +7268,7 @@
 
             // 如果不是自动刷新，显示开始提示
             if (!isAutoRefresh) {
-              this.showToast(`正在刷新追剧日历，共 ${idsToRefresh.length} 个节目`);
+              this.showToast(`正在刷新追剧日历，共 ${pairsToRefresh.length} 个季`);
             }
 
             // 批量刷新时输出整体开始日志
@@ -7262,9 +7282,11 @@
 
             let successCount = 0;
             let failCount = 0;
-            for (const id of idsToRefresh) {
-              const sn = tmdbToSeason[id];
-              if (!sn) {
+            for (const pair of pairsToRefresh) {
+              const id = pair.tmdb_id;
+              const sn = pair.season_number;
+              // 第 0 季为有效季数（特别篇），不能被当作空值跳过
+              if (sn === null || sn === undefined || sn === '' || Number.isNaN(Number(sn))) {
                 console.warn('缺少匹配季，跳过刷新', id);
                 failCount++;
                 continue;
@@ -7322,11 +7344,11 @@
             // 如果不是自动刷新，显示完成提示
             if (!isAutoRefresh) {
               if (failCount === 0) {
-                this.showToast(`追剧日历刷新成功，共 ${successCount} 个节目`);
+                this.showToast(`追剧日历刷新成功，共 ${successCount} 个季`);
               } else if (successCount > 0) {
-                this.showToast(`追剧日历刷新完成，${successCount} 个节目成功，${failCount} 个节目失败`);
+                this.showToast(`追剧日历刷新完成，${successCount} 个季成功，${failCount} 个季失败`);
               } else {
-                this.showToast(`追剧日历刷新失败，共 ${failCount} 个节目`);
+                this.showToast(`追剧日历刷新失败，共 ${failCount} 个季`);
               }
             }
           } catch (error) {
@@ -7343,7 +7365,13 @@
         // 刷新单集或合并集的元数据（海报视图使用）
         async refreshEpisodeMetadata(episode) {
           try {
-            if (!episode || !episode.tmdb_id || !episode.season_number) {
+            if (!episode || !episode.tmdb_id) {
+              console.warn('刷新单集元数据失败：缺少必要参数', episode);
+              return;
+            }
+            // 第 0 季为有效值（特别篇），仅在没有季数信息时才视为缺少参数
+            const hasSeasonValue = (episode.season_number !== null && episode.season_number !== undefined && episode.season_number !== '');
+            if (!hasSeasonValue) {
               console.warn('刷新单集元数据失败：缺少必要参数', episode);
               return;
             }
@@ -7411,9 +7439,9 @@
               return;
             }
             
-            // 获取季数：仅使用任务匹配到的季（未匹配则不继续）
+            // 获取季数：仅使用任务匹配到的季（未匹配则不继续；第 0 季为特别篇，同样有效）
             const season_number = task.matched_latest_season_number;
-            if (!season_number) {
+            if (season_number === null || season_number === undefined || season_number === '') {
               this.showToast('该任务未匹配季信息');
               return;
             }
@@ -7467,8 +7495,10 @@
             const currentName = task.task_name || '';
             const currentType = this.getContentTypeCN(task.content_type) || '';
             const currentTmdbId = (task.match && task.match.tmdb_id) || task.match_tmdb_id || (task.calendar_info && task.calendar_info.match && task.calendar_info.match.tmdb_id) || '';
-            // 仅使用匹配季：若未匹配则为空，由界面表现为未匹配
-            const currentSeason = task.matched_latest_season_number || '';
+            // 仅使用匹配季：若未匹配则为空，由界面表现为未匹配（第 0 季为有效值，不能当作空）
+            const currentSeason = (task.matched_latest_season_number !== null && task.matched_latest_season_number !== undefined)
+              ? task.matched_latest_season_number
+              : '';
             const matchedName = task.matched_show_name || '';
             const matchedYear = task.matched_year || '';
 
@@ -7493,14 +7523,14 @@
                 task_name: currentName,
                 content_type: task.content_type || '',
                 tmdb_id: '',
-                season_number: currentSeason || 1,
+                season_number: (currentSeason !== '') ? currentSeason : 1,
                 custom_poster_url: '',
                 local_air_time: airTimeDisplay
               },
               display: {
                 matched_label: matchedName ? `${matchedName}${matchedYear ? ' (' + matchedYear + ')' : ''}` : '未匹配',
                 matched_tmdb_id: currentTmdbId || '',
-                matched_season_number: currentSeason || '',
+                matched_season_number: currentSeason,
                 seasonInputWidth: '32px'
               },
               hint: `若匹配结果不正确，请前往 <a href="https://www.themoviedb.org/" target="_blank" class="tmdb-link">TMDB</a> 搜索对应的正确条目，并使用该条目网址末尾的数字（即 TMDB ID）来修正匹配`
@@ -7510,7 +7540,9 @@
             // 初始化季数输入宽度
             this.$nextTick(() => {
               try {
-                const initVal = String(this.editMetadata.form.season_number || '1');
+                const initVal = (this.editMetadata.form.season_number !== null && this.editMetadata.form.season_number !== undefined && this.editMetadata.form.season_number !== '')
+                  ? String(this.editMetadata.form.season_number)
+                  : '1';
                 const px = this.measureSeasonInputWidth(initVal);
                 this.$set(this.editMetadata.display, 'seasonInputWidth', px + 'px');
               } catch (e) {}
@@ -7518,13 +7550,13 @@
             // 若已匹配但没有季数信息，则从后端获取最新季数用于展示
             try {
               const tid = this.editMetadata.display.matched_tmdb_id;
-              const hasSeason = !!this.editMetadata.display.matched_season_number;
+              const hasSeason = (this.editMetadata.display.matched_season_number !== '' && this.editMetadata.display.matched_season_number != null);
               if (tid && !hasSeason) {
                 axios.get('/api/calendar/show_info', { params: { tmdb_id: tid } })
                   .then(res => {
                     if (res.data && res.data.success && res.data.data) {
                       const sn = res.data.data.latest_season_number;
-                      if (sn) {
+                      if (sn !== null && sn !== undefined && sn !== '') {
                         this.$set(this.editMetadata.display, 'matched_season_number', sn);
                       }
                     }
@@ -7590,7 +7622,9 @@
             // 如果没有任何变化则直接关闭
             const noNameChange = (payload.new_task_name || '') === (this.editMetadata.original.task_name || '');
             const noTypeChange = (payload.new_content_type || '') === (this.editMetadata.original.content_type || '');
-            const noRematch = !(payload.new_tmdb_id && String(payload.new_tmdb_id).trim()) && !(payload.new_season_number && String(payload.new_season_number).trim());
+            // 第 0 季（特别篇）为有效输入，不能当作空值
+            const hasSeasonInput = (payload.new_season_number !== null && payload.new_season_number !== undefined && String(payload.new_season_number).trim() !== '');
+            const noRematch = !(payload.new_tmdb_id && String(payload.new_tmdb_id).trim()) && !hasSeasonInput;
             const noPosterChange = !(payload.custom_poster_url && String(payload.custom_poster_url).trim());
             const noAirTimeChange = (String(payload.local_air_time || '') === String(this.editMetadata.original.local_air_time || ''));
             if (noNameChange && noTypeChange && noRematch && noPosterChange && noAirTimeChange) {
@@ -7649,11 +7683,12 @@
                 // 根据后端返回的信息，决定是否刷新以及刷新哪个节目
                 // 只有在确实有修改（changed=true）且有有效的 tmdb_id 和 season_number 时才刷新
                 let refreshPromise = Promise.resolve();
-                if (res.data.changed && res.data.tmdb_id && res.data.season_number) {
+                const hasSeasonToRefresh = (res.data.season_number !== null && res.data.season_number !== undefined && String(res.data.season_number).trim() !== '');
+                if (res.data.changed && res.data.tmdb_id && hasSeasonToRefresh) {
                   // 只刷新被编辑的单个节目，使用 DEBUG 级别日志
                   const tmdbIdToRefresh = parseInt(res.data.tmdb_id);
                   const seasonNumberToRefresh = parseInt(res.data.season_number);
-                  if (tmdbIdToRefresh && seasonNumberToRefresh) {
+                  if (tmdbIdToRefresh && !Number.isNaN(seasonNumberToRefresh) && seasonNumberToRefresh >= 0) {
                     // 直接调用 refresh_season API，使用 DEBUG 级别日志
                     refreshPromise = axios.get('/api/calendar/refresh_season', {
                       params: {
@@ -8622,14 +8657,19 @@
 
           if (episode.is_merged && Array.isArray(episode.original_episodes) && episode.original_episodes.length) {
             const lines = episode.original_episodes.map(ep => {
-              const s = ep.season_number ? pad2(ep.season_number) : pad2(episode.season_number || 1);
+              // 第 0 季为有效值（特别篇），需用显式判断而非 or
+              const epSeason = (ep.season_number !== null && ep.season_number !== undefined && ep.season_number !== '')
+                ? ep.season_number
+                : episode.season_number;
+              const s = (epSeason !== null && epSeason !== undefined && epSeason !== '') ? pad2(epSeason) : '01';
               const e = ep.episode_number ? pad2(ep.episode_number) : '';
               const title = ep.name || '';
               return `${timePrefix}S${s}E${e} ${title}`.trim();
             });
             return lines.join('\n');
           }
-          const s = episode.season_number ? pad2(episode.season_number) : '01';
+          const rawSeason = episode.season_number;
+          const s = (rawSeason !== null && rawSeason !== undefined && rawSeason !== '') ? pad2(rawSeason) : '01';
           const e = episode.episode_number ? pad2(episode.episode_number) : '01';
           const title = episode.name || '';
           return `${timePrefix}S${s}E${e} ${title}`.trim();
@@ -8682,17 +8722,27 @@
         getTaskSeasonNumber(task) {
           try {
             if (!task) return null;
+            // 季数 0 为有效值（特别篇），需用显式判断而非 or
+            const pickSeason = (...values) => {
+              for (const v of values) {
+                if (v === null || v === undefined || v === '') continue;
+                return v;
+              }
+              return null;
+            };
             // 优先从 calendar.tasks 中获取匹配的任务信息
             const calendarTask = this.getCalendarTaskByName(task.taskname);
             if (calendarTask) {
-              return (calendarTask.match && calendarTask.match.latest_season_number) || 
-                     calendarTask.matched_latest_season_number || 
-                     calendarTask.season_number;
+              return pickSeason(
+                (calendarTask.match && calendarTask.match.latest_season_number),
+                calendarTask.matched_latest_season_number,
+                calendarTask.season_number
+              );
             }
             // 如果 calendar.tasks 中没有，则从任务配置中获取
             const cal = (task.calendar_info) || {};
             const match = cal.match || {};
-            return match.latest_season_number || task.season_number;
+            return pickSeason(match.latest_season_number, task.season_number);
           } catch (e) {
             return null;
           }
@@ -8703,9 +8753,9 @@
             if (!task) return;
             const tmdbId = this.getTaskTmdbId(task);
             if (tmdbId) {
-              // 获取匹配的季数
+              // 获取匹配的季数（第 0 季为有效值）
               const seasonNumber = this.getTaskSeasonNumber(task);
-              if (seasonNumber) {
+              if (seasonNumber !== null && seasonNumber !== undefined && seasonNumber !== '') {
                 // 打开特定季的页面
                 const url = `https://www.themoviedb.org/tv/${tmdbId}/season/${seasonNumber}`;
                 window.open(url, '_blank');
@@ -8725,9 +8775,13 @@
           try {
             const tmdbId = episode.tmdb_id || (episode.task_info && episode.task_info.match && episode.task_info.match.tmdb_id) || (episode.task_info && episode.task_info.tmdb_id);
             if (!tmdbId) return;
-            const season = episode.season_number || (episode.original_episodes && episode.original_episodes.length ? episode.original_episodes[0].season_number : 1);
+            // 第 0 季为有效值（特别篇），仅在没有季数信息时才回退
+            let season = episode.season_number;
+            if (season === null || season === undefined || season === '') {
+              season = (episode.original_episodes && episode.original_episodes.length) ? episode.original_episodes[0].season_number : 1;
+            }
             const episodeNum = episode.is_merged && episode.episode_range ? episode.episode_range.end : episode.episode_number;
-            if (!season || !episodeNum) return;
+            if (season === null || season === undefined || season === '' || !episodeNum) return;
             const url = `https://www.themoviedb.org/tv/${tmdbId}/season/${parseInt(season)}/episode/${parseInt(episodeNum)}`;
             window.open(url, '_blank');
           } catch (e) {
@@ -17674,7 +17728,8 @@
             if (Array.isArray(episode.original_episodes) && episode.original_episodes.length > 0) {
               return episode.original_episodes.some(ep => {
                 const key = makeKey({
-                  season_number: ep.season_number || episode.season_number,
+                  // 第 0 季为有效值（特别篇），需用显式判断而非 or
+                  season_number: (ep.season_number !== null && ep.season_number !== undefined) ? ep.season_number : episode.season_number,
                   episode_number: ep.episode_number,
                   air_date: ep.air_date || episode.air_date
                 });

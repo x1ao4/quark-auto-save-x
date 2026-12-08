@@ -686,12 +686,44 @@ class CalendarDB:
         ]
 
     @retry_on_locked(max_retries=3, base_delay=0.1)
-    def list_all_latest_episodes(self):
-        """返回所有已知剧目的最新季的所有集（扁平列表，供前端汇总显示）"""
+    def list_all_latest_episodes(self, season_pairs=None):
+        """返回剧集列表（扁平结构，供前端汇总显示）
+
+        参数:
+            season_pairs: 可选的 [(tmdb_id, season_number), ...]，按任务引用的季返回；
+                          未提供时回退为每个节目的 latest_season_number（旧行为）。
+        说明:
+            同一节目可能被多个任务订阅不同季（如第 0 季特别篇 + 第 8 季），
+            传入 season_pairs 可让这些季同时出现在追剧日历中。
+        """
         cursor = self.conn.cursor()
+        result = []
+        if season_pairs:
+            for tmdb_id, season_number in season_pairs:
+                try:
+                    cursor.execute(
+                        'SELECT tmdb_id, name, year, status, poster_local_path FROM shows WHERE tmdb_id=?',
+                        (int(tmdb_id),)
+                    )
+                    row = cursor.fetchone()
+                    if not row:
+                        continue
+                    eps = self.list_latest_season_episodes(int(tmdb_id), int(season_number))
+                    for e in eps:
+                        result.append({
+                            'tmdb_id': int(row[0]),
+                            'show_name': row[1],
+                            'year': row[2],
+                            'status': row[3],
+                            'poster_local_path': row[4],
+                            'season_number': int(season_number),
+                            **e,
+                        })
+                except Exception:
+                    continue
+            return result
         cursor.execute('SELECT tmdb_id, name, year, status, poster_local_path, latest_season_number FROM shows')
         shows = cursor.fetchall()
-        result = []
         for tmdb_id, name, year, status, poster_local_path, latest_season in shows:
             eps = self.list_latest_season_episodes(tmdb_id, latest_season)
             for e in eps:
@@ -736,8 +768,17 @@ class CalendarDB:
                 pass
 
             # 2) 清理 seasons/episodes 与 season_metrics（仅保留任务声明的 (tmdb_id, season)）
-            # 组装参数列表
-            pairs = [(int(tid), int(sn)) for (tid, sn) in (valid_task_pairs or []) if tid and sn]
+            # 组装参数列表：季数 0 为有效季（特别篇，用户手动匹配时使用），不能被过滤
+            pairs = []
+            for (tid, sn) in (valid_task_pairs or []):
+                if not tid or sn is None:
+                    continue
+                try:
+                    if str(sn).strip() == '':
+                        continue
+                    pairs.append((int(tid), int(sn)))
+                except Exception:
+                    continue
 
             if not pairs:
                 # 没有任何有效任务映射：清空 seasons/episodes/season_metrics
