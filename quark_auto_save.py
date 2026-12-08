@@ -1580,6 +1580,14 @@ class Quark:
         self.nickname = ""
         self.mparam = self._match_mparam_form_cookie(cookie)
         self.savepath_fid = {"/": "0"}
+        # 本轮任务的文件身份信息：用于区分「本轮新增文件」与「已有文件重命名」
+        # new_file_names/new_file_fids 来自本轮转存后构建的文件树，是判断新增文件的唯一依据
+        self.new_file_names = set()
+        self.new_file_fids = set()
+        # 本轮新增文件的条目 [(文件名, fid), ...]，用于解析重命名后的实际文件名
+        self.new_file_entries = []
+        # 本轮每一次成功重命名的记录（含文件身份），供文件树重建、插件等下游使用
+        self.rename_records = []
 
     def _match_mparam_form_cookie(self, cookie):
         mparam = {}
@@ -3060,6 +3068,161 @@ class Quark:
             print(f"检查文件记录时出错: {e}")
             return False
 
+    # ------------------------------------------------
+    # 文件身份判定（新增文件 / 已有文件）
+    # 说明：文件树只包含本轮新转存（含新解压）的文件，是「新增文件」的唯一依据；
+    #      重命名只是文件名变化，不改变文件是否新增的身份。
+    # ------------------------------------------------
+    @staticmethod
+    def _extract_tree_file_identity(tree):
+        """从转存文件树中提取文件身份（文件名、文件 fid、文件条目）
+
+        Args:
+            tree: 转存完成后构建的文件树（treelib.Tree），只包含本轮新增文件
+
+        Returns:
+            tuple: (文件名集合, 文件 fid 集合, 文件条目列表 [(文件名, fid), ...])
+        """
+        names = set()
+        fids = set()
+        entries = []
+        if not tree or not hasattr(tree, "all_nodes_itr"):
+            return names, fids, entries
+        try:
+            nodes = list(tree.all_nodes_itr())
+        except Exception:
+            return names, fids, entries
+        for node in nodes:
+            data = getattr(node, "data", None) or {}
+            # 目录节点不是文件，跳过
+            if data.get("is_dir", True):
+                continue
+            name = (getattr(node, "tag", "") or "").strip()
+            # 兼容带图标前缀的旧格式节点
+            for icon in ("🎞️", "📁", "🖼️", "🎵", "📄", "📦", "📝", "💬"):
+                if name.startswith(icon):
+                    name = name[len(icon):].strip()
+                    break
+            if not name:
+                # 节点名缺失时退回路径中的文件名
+                name = os.path.basename((data.get("path") or "").rstrip("/"))
+            if name:
+                names.add(name)
+            fid = str(data.get("fid") or "")
+            if fid:
+                fids.add(fid)
+            if name:
+                entries.append((name, fid))
+        return names, fids, entries
+
+    def set_new_file_identity(self, tree):
+        """记录本轮新增文件的身份，并清空上一轮的重命名记录
+
+        需在转存完成后、重命名之前调用，作为后续判断「新增 / 已有」的依据。
+
+        Args:
+            tree: do_save_task 返回的文件树（无新增文件时为 False）
+        """
+        (
+            self.new_file_names,
+            self.new_file_fids,
+            self.new_file_entries,
+        ) = self._extract_tree_file_identity(tree)
+        self.rename_records = []
+
+    def has_new_files(self):
+        """本轮是否存在新增文件（与是否只发生重命名无关）"""
+        return bool(
+            self.new_file_names
+            or self.new_file_fids
+            or self.get_new_files_after_rename()
+        )
+
+    def is_new_file(self, file_info):
+        """判断文件是否为本轮新增文件
+
+        依据转存文件树中的身份判断：文件 fid 命中，或重命名前的文件名命中。
+        仅发生重命名的已有文件不满足以上条件，因此不会被判定为新增。
+
+        Args:
+            file_info: 目录中的文件信息（含 fid、file_name）
+
+        Returns:
+            bool: 是否为本轮新增文件
+        """
+        if not file_info:
+            return False
+        fid = str(file_info.get("fid") or "")
+        if fid and fid in self.new_file_fids:
+            return True
+        name = file_info.get("file_name") or ""
+        return bool(name) and name in self.new_file_names
+
+    def record_rename(self, file_info, new_name, subdir_path="", is_new=None):
+        """记录一次成功的重命名，并标注该文件的身份
+
+        Args:
+            file_info: 被重命名的文件信息
+            new_name: 重命名后的文件名
+            subdir_path: 子目录路径（根目录为空）
+            is_new: 显式指定是否本轮新增；None 时按文件身份自动判断
+        """
+        if is_new is None:
+            try:
+                is_new = self.is_new_file(file_info)
+            except Exception:
+                is_new = False
+        file_info = file_info or {}
+        self.rename_records.append({
+            "old_name": file_info.get("file_name", ""),
+            "new_name": new_name,
+            "fid": str(file_info.get("fid") or ""),
+            "is_new": bool(is_new),
+            "subdir": subdir_path or "",
+        })
+
+    def get_new_files_after_rename(self):
+        """本轮新增文件在重命名后的实际文件名集合
+
+        只对「新增文件」的重命名做映射，已有文件的重命名不会进入该集合。
+        """
+        renamed_names = {}
+        renamed_fids = {}
+        for record in self.rename_records:
+            if not record.get("is_new"):
+                continue
+            old_name = record.get("old_name") or ""
+            new_name = record.get("new_name") or ""
+            if old_name and new_name:
+                renamed_names[old_name] = new_name
+            fid = record.get("fid") or ""
+            if fid and new_name:
+                renamed_fids[fid] = new_name
+        result = set()
+        # 逐个新增文件解析重命名后的实际文件名：fid 命中优先，其次按重命名前的文件名映射
+        for name, fid in self.new_file_entries:
+            if fid and fid in renamed_fids:
+                result.add(renamed_fids[fid])
+            elif name and name in renamed_names:
+                result.add(renamed_names[name])
+            elif name:
+                result.add(name)
+        # 兜底：显式标记为新增的重命名（如转存后立即重命名、文件未进入文件树）
+        result.update(renamed_names.values())
+        return result
+
+    def get_renamed_existing_files(self):
+        """本轮被重命名的已有文件（重命名前后文件名），这些文件不属于新增文件"""
+        names = set()
+        for record in self.rename_records:
+            if record.get("is_new"):
+                continue
+            if record.get("old_name"):
+                names.add(record["old_name"])
+            if record.get("new_name"):
+                names.add(record["new_name"])
+        return names
+
     def do_save_task(self, task):
         # 每轮任务重置：更新目录下「转存轮询仅提示一次」（实例级，子任务 copy 不影响）
         self._transfer_poll_ui_done = False
@@ -4454,6 +4617,8 @@ class Quark:
                     if isinstance(rename_return, dict) and rename_return.get("code") == 0:
                         rename_log = f"重命名: {dir_file['file_name']} → {save_name}"
                         rename_logs.append(rename_log)
+                        # 记录文件身份：顺序命名会对目录下所有文件生效，需区分新增文件与已有文件
+                        self.record_rename(dir_file, save_name, subdir_path)
                         # 移除直接打印的部分，由do_save负责打印
                         # print(rename_log)
                         is_rename_count += 1
@@ -4982,6 +5147,10 @@ class Quark:
                             if rename_result["code"] == 0:
                                 log_message = f"重命名: {dir_file['file_name']} → {target_name}"
                                 rename_logs.append(log_message)
+                                # 此处的重命名对象是本轮刚转存/解压的文件，直接标记为新增
+                                self.record_rename(
+                                    dir_file, target_name, subdir_path, is_new=True
+                                )
                                 renamed_count += 1
                                 for df in fresh_dir_file_list:
                                     if df["fid"] == dir_file["fid"]:
@@ -5053,6 +5222,8 @@ class Quark:
                         if rename_return["code"] == 0:
                             # 收集日志但不打印
                             rename_logs.append(f"重命名: {dir_file['file_name']} → {new_name}")
+                            # 记录文件身份：此处多为已有文件的重命名，按文件身份判断是否为新增
+                            self.record_rename(dir_file, new_name, subdir_path)
                             is_rename_count += 1
                             # 更新dir_file_list中的文件名，防止后续重名判断出错
                             for df in dir_file_list:
@@ -5080,6 +5251,7 @@ class Quark:
                             if target_exists:
                                 # 对于已经成功的情况，我们仍然记录成功
                                 rename_logs.append(f"重命名: {dir_file['file_name']} → {new_name}")
+                                self.record_rename(dir_file, new_name, subdir_path)
                                 is_rename_count += 1
                                 # 更新dir_file_list中的文件名
                                 for df in dir_file_list:
@@ -5235,6 +5407,8 @@ class Quark:
                             # 收集日志但不打印
                             log_message = f"重命名: {dir_file['file_name']} → {new_name}"
                             rename_logs.append(log_message)
+                            # 记录文件身份：正则命名会对目录下所有文件生效，需区分新增文件与已有文件
+                            self.record_rename(dir_file, new_name, subdir_path)
                             is_rename_count += 1
                             # 更新dir_file_list中的文件名，防止后续重名判断出错
                             for df in dir_file_list:
@@ -5616,6 +5790,10 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
             
             # 执行保存任务
             is_new_tree = account.do_save_task(task)
+
+            # 记录本轮新增文件的身份，作为后续「新增文件识别」的唯一依据
+            # 重命名不会改变文件身份，因此已有文件仅重命名后不会被当作新增文件
+            account.set_new_file_identity(is_new_tree)
             
             # 检查是否需要清除重复的通知
             # 由于在修改顺序，现在不需要特殊处理通知
@@ -5735,6 +5913,12 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
             keep_structure_check = "keep_structure" in auto_extract_mode_check if account._is_auto_extract_enabled(auto_extract_mode_check) else False
             auto_extract_subdirs_check = task.get("_auto_extract_subdirs") or []
             
+            # 本轮新增文件（重命名后的实际文件名）：只包含真正新增的文件，
+            # 已有文件的重命名不会进入该集合，因此不会污染文件树
+            new_actual_names = account.get_new_files_after_rename()
+            # 本轮被重命名的已有文件（重命名前后名称），用于排除“重命名即新增”的误判
+            renamed_existing_names = account.get_renamed_existing_files()
+            
             # 如果是保持原目录结构模式且有自动解压的子目录，跳过重新创建文件树
             # 因为文件已经在子目录中，文件树会通过 _auto_extract_subdirs 的逻辑来显示
             if keep_structure_check and auto_extract_subdirs_check:
@@ -5747,6 +5931,9 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                 and (task.get("use_sequence_naming") or task.get("use_episode_naming"))
                 # 启用「更新目录」时保留 do_save_task 合并后的完整目录树；勿用仅扫描保存根目录的 new_tree 覆盖（否则会丢失子文件夹展示）
                 and not task.get("update_subdir")
+                # 只有本轮确实存在新增文件时才重建文件树；仅有已有文件被重命名时
+                # 保持 is_new_tree 原值（无新增文件），避免重命名被误判为新增
+                and new_actual_names
             ):
                 # 获取当前目录
                 savepath = re.sub(r"/{2,}", "/", f"/{task['savepath']}")
@@ -5761,19 +5948,6 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                             "is_dir": True,
                         },
                     )
-                    
-                    # 获取实际的文件名映射
-                    actual_file_names = account.get_actual_file_names_from_directory(task, rename_logs)
-
-                    # 从重命名日志中提取预期的文件名映射
-                    expected_renamed_files = {}
-                    for log in rename_logs:
-                        # 格式：重命名: 旧名 → 新名
-                        match = re.search(r'重命名: (.*?) → (.+?)($|\s|，|失败)', log)
-                        if match:
-                            old_name = match.group(1).strip()
-                            expected_new_name = match.group(2).strip()
-                            expected_renamed_files[old_name] = expected_new_name
 
                     # 获取文件列表，只添加重命名的文件
                     fresh_dir_file_list = account.ls_dir(account.savepath_fid[savepath])
@@ -5847,26 +6021,24 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                                     continue
                             
                             # 检查这个文件是否是当次转存的文件
+                            # 依据文件身份判断：本轮新增文件（重命名后的实际文件名 / 文件 fid）
+                            # 已有文件仅被重命名时不会命中，因此不会被当作新增文件
                             is_transferred_file = False
                             check_method = None
 
-                            # 方法1：检查文件名是否在实际重命名结果中
-                            if file["file_name"] in actual_file_names.values():
+                            # 方法1：文件名是本轮新增文件重命名后的实际文件名
+                            if file["file_name"] in new_actual_names:
                                 is_transferred_file = True
-                                check_method = "method1_actual_names"
+                                check_method = "method1_new_file_names"
 
-                            # 方法2：检查文件名是否在预期重命名结果中（用于重命名失败的情况）
-                            elif file["file_name"] in expected_renamed_files.values():
+                            # 方法2：文件 fid 属于本轮新增文件（文件名变化不影响身份判断）
+                            elif str(file.get("fid") or "") in account.new_file_fids:
                                 is_transferred_file = True
-                                check_method = "method2_expected_values"
-
-                            # 方法3：检查文件名是否是原始文件名（重命名失败保持原名）
-                            elif file["file_name"] in expected_renamed_files.keys():
-                                is_transferred_file = True
-                                check_method = "method3_expected_keys"
+                                check_method = "method2_new_file_fids"
                             
-                            # 方法4：扁平化模式下，检查文件是否是最近创建的（可能是转存的文件）
-                            elif flat_mode:
+                            # 方法3：扁平化模式下，检查文件是否是最近创建的（可能是转存的文件）
+                            # 排除本轮被重命名的已有文件：重命名会刷新修改时间，但它们并不是新增文件
+                            elif flat_mode and file["file_name"] not in renamed_existing_names:
                                 file_updated_at = file.get("updated_at", 0)
                                 # 处理毫秒级时间戳
                                 if file_updated_at > 4102444800:  # 2100年的时间戳
@@ -5875,7 +6047,7 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                                     time_diff = current_time - int(file_updated_at)
                                     if time_diff < time_threshold:
                                         is_transferred_file = True
-                                        check_method = "method4_recent_file"
+                                        check_method = "method3_recent_file"
 
                             if is_transferred_file:
                                 new_tree.create_node(
@@ -6998,7 +7170,14 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
             
             
             # 如果是剧集命名模式并且成功进行了重命名，单独显示排序好的文件列表
-            elif is_rename and task.get("use_episode_naming") and task.get("episode_naming"):
+            # 只有本轮存在新增文件时才以“新增文件”名义展示；仅有已有文件被重命名时
+            # 重命名日志会单独打印，不应出现“新增文件”提示
+            elif (
+                is_rename
+                and task.get("use_episode_naming")
+                and task.get("episode_naming")
+                and account.has_new_files()
+            ):
                 # 重新获取文件列表
                 savepath = re.sub(r"/{2,}", "/", f"/{task['savepath']}")
                 dir_file_list = account.ls_dir(account.savepath_fid[savepath])
@@ -7202,7 +7381,13 @@ def do_save(account, tasklist=[], ignore_execution_rules=False):
                 if display_files:
                     add_notify("")
             # 添加正则命名模式的文件树显示逻辑
-            elif is_rename and not is_special_sequence and task.get("pattern") is not None:
+            # 只有本轮存在新增文件时才以“新增文件”名义展示；已有文件仅重命名时不展示
+            elif (
+                is_rename
+                and not is_special_sequence
+                and task.get("pattern") is not None
+                and account.has_new_files()
+            ):
                 # 重新获取文件列表
                 savepath = re.sub(r"/{2,}", "/", f"/{task['savepath']}")
                 dir_file_list = account.ls_dir(account.savepath_fid[savepath])

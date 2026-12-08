@@ -79,7 +79,8 @@ class Aria2:
         # 获取重命名日志，优先使用传入的参数
         rename_logs = kwargs.get("rename_logs", [])
                 
-        # 从重命名日志中提取文件信息
+        # 从重命名日志中提取文件信息（仅用于把「转存时的文件名」映射为「重命名后的文件名」）
+        # 注意：重命名日志同时包含已有文件的重命名，不能作为下载任务的来源
         renamed_files = {}
         for log in rename_logs:
             if "重命名:" in log and " → " in log:
@@ -96,7 +97,8 @@ class Aria2:
                     renamed_files[old_name] = new_name
         
         # 获取文件树，确定本次需要下载的文件
-        current_files_to_download = set()
+        # 文件树只包含本轮真正新增的文件，已有文件的重命名不会出现在其中
+        tree_file_names = set()
         savepath = f"/{task['savepath']}".replace('//', '/')
         
         # 从文件树获取文件
@@ -113,14 +115,12 @@ class Aria2:
                             tag_text = tag_text[len(icon):].strip()
                             break
                     filename = tag_text
-                    current_files_to_download.add(filename)
-        
-        # 如果从树中没有获取到文件，使用重命名后的文件
-        if not current_files_to_download and renamed_files:
-            current_files_to_download = set(renamed_files.values())
-        
-        # 检查是否获取到了需要下载的文件
-        if not current_files_to_download:
+                    tree_file_names.add(filename)
+
+        # 重命名映射只作用于文件树中的新增文件：
+        # 已有文件仅发生重命名时不会进入下载列表，因此不会创建下载任务
+        # 没有新增文件时直接跳过（重命名不产生下载任务）
+        if not tree_file_names:
             print("📝 Aria2: 未找到需要下载的文件，跳过下载")
             return
             
@@ -130,7 +130,20 @@ class Aria2:
             return
             
         dir_fid = account.savepath_fid[savepath]
-        dir_files = account.ls_dir(dir_fid)
+        dir_files = account.ls_dir(dir_fid) or []
+        dir_file_names = {
+            file.get("file_name", "") for file in dir_files if not file.get("dir", False)
+        }
+
+        # 把「转存时的文件名」解析为「当前实际存在的文件名」：
+        # 重命名成功用重命名后的名字，重命名失败或未重命名则保持原名
+        current_files_to_download = set()
+        for file_name in tree_file_names:
+            renamed_name = renamed_files.get(file_name)
+            if renamed_name and renamed_name in dir_file_names:
+                current_files_to_download.add(renamed_name)
+            elif file_name in dir_file_names:
+                current_files_to_download.add(file_name)
         
         # 筛选出当次转存的文件
         file_fids = []
@@ -146,8 +159,8 @@ class Aria2:
             # 检查文件是否是当次转存的文件
             is_current_file = False
             
-            # 直接匹配文件名或重命名后的文件
-            if file_name in current_files_to_download or file_name in renamed_files.values():
+            # 只匹配「本轮新增文件」（文件树中的文件及其重命名后的文件名）
+            if file_name in current_files_to_download:
                 is_current_file = True
             
             if is_current_file:
