@@ -3290,9 +3290,15 @@ def ensure_calendar_info_for_tasks() -> bool:
 
         cal = task.get('calendar_info') or {}
         extracted = cal.get('extracted') or {}
+        # 保存路径中用户显式指定的 TMDB ID（如 {tmdb-112732}），优先于关键词匹配
+        path_tmdb_id = extractor.extract_tmdb_id_from_path(save_path)
 
-        # 提取 extracted（仅在缺失时）
-        need_extract = not extracted or not extracted.get('show_name')
+        # 提取 extracted（缺失时，或路径中指定的 TMDB ID 发生变化时）
+        need_extract = (
+            not extracted
+            or not extracted.get('show_name')
+            or (path_tmdb_id is not None and int(extracted.get('tmdb_id') or 0) != path_tmdb_id)
+        )
         if need_extract:
             info = extractor.extract_show_info_from_path(save_path)
             # 优先使用任务已有的 content_type（从创建位置判定），如果没有则使用从保存路径判定的类型
@@ -3301,20 +3307,45 @@ def ensure_calendar_info_for_tasks() -> bool:
                 'show_name': info.get('show_name', ''),
                 'year': info.get('year', ''),
                 'content_type': existing_content_type,
+                'tmdb_id': info.get('tmdb_id'),
             }
             cal['extracted'] = extracted
             changed = True
 
-        # 匹配 TMDB（仅在缺失时）
+        # 路径中的 ID 标记被移除时，同步清除记录，避免残留旧 ID 影响后续匹配
+        if path_tmdb_id is None and extracted.get('tmdb_id'):
+            extracted['tmdb_id'] = None
+            cal['extracted'] = extracted
+            changed = True
+
+        # 匹配 TMDB（缺失时，或路径中指定的 ID 与现有匹配不一致时）
         match = cal.get('match') or {}
-        if tmdb_service and not match.get('tmdb_id') and extracted.get('show_name'):
+        target_tmdb_id = path_tmdb_id if path_tmdb_id is not None else extracted.get('tmdb_id')
+        need_match = (
+            not match.get('tmdb_id')
+            or (target_tmdb_id is not None and int(match.get('tmdb_id') or 0) != int(target_tmdb_id))
+        )
+        # 已有匹配且路径指定了 ID 时，直接用匹配到的剧名回填脏数据（不发请求）
+        if (not need_match) and target_tmdb_id and (not extracted.get('show_name') or str(extracted.get('show_name')).isdigit()):
+            matched_name = match.get('matched_show_name')
+            if matched_name:
+                extracted['show_name'] = matched_name
+                cal['extracted'] = extracted
+                changed = True
+
+        if tmdb_service and need_match and (target_tmdb_id or extracted.get('show_name')):
             try:
-                key = (extracted.get('show_name') or '', extracted.get('year') or '')
-                if key in search_cache:
-                    search = search_cache[key]
+                if target_tmdb_id:
+                    # 用户已在保存路径指定 TMDB ID，直接按 ID 取详情，跳过关键词搜索
+                    search = {'id': int(target_tmdb_id)}
+                    logging.debug(f"使用保存路径指定的 TMDB ID: {target_tmdb_id} (task={task_name})")
                 else:
-                    search = tmdb_service.search_tv_show(extracted.get('show_name'), extracted.get('year') or None)
-                    search_cache[key] = search
+                    key = (extracted.get('show_name') or '', extracted.get('year') or '')
+                    if key in search_cache:
+                        search = search_cache[key]
+                    else:
+                        search = tmdb_service.search_tv_show(extracted.get('show_name'), extracted.get('year') or None)
+                        search_cache[key] = search
                 if search and search.get('id'):
                     tmdb_id = search['id']
                     if tmdb_id in details_cache:
@@ -3322,6 +3353,12 @@ def ensure_calendar_info_for_tasks() -> bool:
                     else:
                         details = tmdb_service.get_tv_show_details(tmdb_id) or {}
                         details_cache[tmdb_id] = details
+                    if target_tmdb_id and not details:
+                        # 指定的 ID 无效或请求失败：不做匹配也不降级类型，留待下次重试
+                        logging.warning(f"保存路径指定的 TMDB ID 无法获取详情，跳过匹配: tmdb_id={tmdb_id}, task={task_name}")
+                        if cal and task.get('calendar_info') != cal:
+                            task['calendar_info'] = cal
+                        continue
                     seasons = details.get('seasons', [])
                     logging.debug(f"TMDB季数数据: {seasons}")
                     
@@ -3358,7 +3395,9 @@ def ensure_calendar_info_for_tasks() -> bool:
                         logging.debug(f"没有找到已播出的季，回退到第1季: {latest_season_number}")
 
                     # 使用新的方法获取中文标题，支持从别名中获取中国地区的别名
-                    chinese_title = tmdb_service.get_chinese_title_with_fallback(tmdb_id, extracted.get('show_name', ''))
+                    # 指定 ID 时用 TMDB 名称兜底，避免路径末段是季目录（如 01）时被当成剧名
+                    fallback_title = (details.get('name') or details.get('original_name') or '') if target_tmdb_id else extracted.get('show_name', '')
+                    chinese_title = tmdb_service.get_chinese_title_with_fallback(tmdb_id, fallback_title)
                     
                     cal['match'] = {
                         'matched_show_name': chinese_title,
@@ -3367,6 +3406,10 @@ def ensure_calendar_info_for_tasks() -> bool:
                         'latest_season_number': latest_season_number,
                         'latest_season_fetch_url': f"/tv/{tmdb_id}/season/{latest_season_number}",
                     }
+                    # 指定 ID 时回填剧名，避免 extracted.show_name 残留季目录名（如 01）
+                    if target_tmdb_id and (not extracted.get('show_name') or str(extracted.get('show_name')).isdigit()):
+                        extracted['show_name'] = chinese_title
+                        cal['extracted'] = extracted
                     changed = True
                 else:
                     # 未匹配到任何 TMDB 节目时，将类型矫正为 other
@@ -6710,20 +6753,41 @@ def process_single_task_async(task, tmdb_service, cal_db):
                 'show_name': info.get('show_name', ''),
                 'year': info.get('year', ''),
                 'content_type': existing_content_type,
+                'tmdb_id': info.get('tmdb_id'),
             }
             cal['extracted'] = extracted
             task['calendar_info'] = cal
 
+        # 保存路径中用户显式指定的 TMDB ID（如 {tmdb-112732}），优先于关键词匹配
+        target_tmdb_id = extracted.get('tmdb_id')
+        if not target_tmdb_id:
+            # 兼容旧数据：extracted 中未记录 tmdb_id 时，直接从保存路径解析
+            try:
+                target_tmdb_id = TaskExtractor().extract_tmdb_id_from_path(task.get('savepath', ''))
+            except Exception:
+                target_tmdb_id = None
+        if target_tmdb_id:
+            try:
+                target_tmdb_id = int(target_tmdb_id)
+            except (TypeError, ValueError):
+                target_tmdb_id = None
+
         # 如果还没有 TMDB 匹配，进行匹配
-        if not tmdb_id and extracted.get('show_name'):
+        if not tmdb_id and (target_tmdb_id or extracted.get('show_name')):
             try:
                 show_name = extracted.get('show_name', '')
                 year = extracted.get('year') or None
                 search_result = None
-                match_type = None  # 'exact' 或 'name_only'
-                
+                match_type = None  # 'exact' / 'name_only' / 'manual_id'
+
+                # 指定了 TMDB ID 时直接使用，跳过关键词搜索
+                if target_tmdb_id:
+                    search_result = {'id': target_tmdb_id}
+                    match_type = 'manual_id'
+                    logging.debug(f"process_single_task_async - 使用保存路径指定的 TMDB ID: {target_tmdb_id}")
+
                 # 优先级匹配逻辑：先尝试精准匹配（名称+年份），无结果时再按名称匹配
-                if year:
+                if not search_result and year:
                     # 第一步：尝试精准匹配（名称+年份）
                     search_results = tmdb_service.search_tv_show_all(show_name, year)
                     if search_results:
@@ -6791,6 +6855,10 @@ def process_single_task_async(task, tmdb_service, cal_db):
                 if search_result and search_result.get('id'):
                     tmdb_id = search_result['id']
                     details = tmdb_service.get_tv_show_details(tmdb_id) or {}
+                    if target_tmdb_id and not details:
+                        # 指定的 ID 无效或请求失败：不写入匹配，留待后续重试
+                        logging.warning(f"process_single_task_async - 保存路径指定的 TMDB ID 无法获取详情，跳过匹配: tmdb_id={tmdb_id}")
+                        return
                     seasons = details.get('seasons', [])
                     
                     # 选择已播出的季中最新的一季
@@ -6821,7 +6889,9 @@ def process_single_task_async(task, tmdb_service, cal_db):
                     if latest_season_number == 0:
                         latest_season_number = 1
 
-                    chinese_title = tmdb_service.get_chinese_title_with_fallback(tmdb_id, extracted.get('show_name', ''))
+                    # 指定 ID 时用 TMDB 名称兜底，避免路径末段是季目录（如 01）时被当成剧名
+                    fallback_title = (details.get('name') or details.get('original_name') or '') if target_tmdb_id else extracted.get('show_name', '')
+                    chinese_title = tmdb_service.get_chinese_title_with_fallback(tmdb_id, fallback_title)
                     
                     cal['match'] = {
                         'matched_show_name': chinese_title,
@@ -6830,6 +6900,10 @@ def process_single_task_async(task, tmdb_service, cal_db):
                         'latest_season_number': latest_season_number,
                         'latest_season_fetch_url': f"/tv/{tmdb_id}/season/{latest_season_number}",
                     }
+                    # 指定 ID 时回填剧名，避免 extracted.show_name 残留季目录名（如 01）
+                    if target_tmdb_id and (not extracted.get('show_name') or str(extracted.get('show_name')).isdigit()):
+                        extracted['show_name'] = chinese_title
+                        cal['extracted'] = extracted
                     task['calendar_info'] = cal
                     
                     # 立即通知前端元数据匹配完成

@@ -27,7 +27,44 @@ class TaskExtractor:
             r'(\d{4})/(\d{1,2})/(\d{1,2})',  # 2025/01/01
             r'(\d{4})\.(\d{1,2})\.(\d{1,2})',  # 2025.01.01
         ]
+
+        # 保存路径中用户显式指定 TMDB ID 的标记模式（优先于关键词匹配）
+        # 支持 {tmdb-112732}、[tmdbid-112732]、(tmdb-112732)、空格 tmdb-112732 空格 等形式
+        # 说明：必须带 tmdb/tmdbid 前缀，避免把普通数字目录（如 /01）误判为 ID
+        self.tmdb_id_patterns = [
+            r'[{\(\[]\s*tmdb(?:id)?\s*[-_]\s*(\d{1,8})\s*[}\)\]]',  # {tmdb-112732}、[tmdbid-112732]、(tmdb-112732)
+            r'(?:^|[\s._\-/])tmdb(?:id)?\s*[-_]\s*(\d{1,8})(?=$|[\s._\-/])',  # 剧名 tmdb-112732、剧名 tmdbid-112732
+        ]
     
+    def extract_tmdb_id_from_path(self, save_path: str) -> Optional[int]:
+        """
+        从保存路径中提取用户显式指定的 TMDB ID
+
+        Args:
+            save_path: 任务的保存路径
+
+        Returns:
+            命中的 TMDB ID；未指定时返回 None
+        """
+        if not save_path:
+            return None
+
+        for pattern in self.tmdb_id_patterns:
+            try:
+                match = re.search(pattern, save_path, re.IGNORECASE)
+            except re.error:
+                continue
+            if not match:
+                continue
+            try:
+                tmdb_id = int(match.group(1))
+            except (TypeError, ValueError):
+                continue
+            if tmdb_id > 0:
+                return tmdb_id
+
+        return None
+
     def extract_show_info_from_path(self, save_path: str) -> Dict:
         """
         从保存路径中提取剧名和年份信息
@@ -36,10 +73,10 @@ class TaskExtractor:
             save_path: 任务的保存路径
             
         Returns:
-            包含剧名和年份的字典
+            包含剧名、年份、类型以及用户指定 TMDB ID 的字典
         """
         if not save_path:
-            return {'show_name': '', 'year': '', 'type': 'other'}
+            return {'show_name': '', 'year': '', 'type': 'other', 'tmdb_id': None}
         
         # 分割路径
         path_parts = save_path.split('/')
@@ -73,11 +110,15 @@ class TaskExtractor:
         
         # 判断内容类型
         content_type = self.determine_content_type(save_path)
-        
+
+        # 用户显式指定的 TMDB ID（存在时由调用方优先按 ID 匹配，跳过关键词搜索）
+        tmdb_id = self.extract_tmdb_id_from_path(save_path)
+
         return {
             'show_name': show_name,
             'year': year,
-            'type': content_type
+            'type': content_type,
+            'tmdb_id': tmdb_id
         }
     
     def extract_show_name_from_taskname(self, task_name: str) -> str:
